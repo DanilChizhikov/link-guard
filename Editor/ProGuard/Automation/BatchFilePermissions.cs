@@ -24,6 +24,43 @@ namespace DTech.LinkGuard.Editor
             return Capture(path);
         }
 
+        public static string CreatePrivateStagingDirectory(string parent)
+        {
+#if UNITY_EDITOR_OSX || UNITY_EDITOR_LINUX
+            string directory = Path.Combine(parent, $".linkguard-{Guid.NewGuid():N}.stage");
+            if (MakePrivateDirectory(directory, 0x1C0) != 0) // 0700
+                throw MetadataError("Create private staging directory");
+            try
+            {
+                ClearInheritedDirectoryAccess(directory);
+                if (Chmod(directory, 0x1C0) != 0)
+                    throw MetadataError("Restrict staging directory");
+                VerifyPrivateDirectory(directory);
+                return directory;
+            }
+            catch
+            {
+                Directory.Delete(directory);
+                throw;
+            }
+#else
+            // On Windows the target security descriptor is applied atomically at file creation.
+            return null;
+#endif
+        }
+
+        public static void CreateEmptyStage(string path, byte[] security)
+        {
+#if UNITY_EDITOR_WIN
+            if (security != null)
+            {
+                CreateWindowsStage(path, security);
+                return;
+            }
+#endif
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        }
+
         public static void Prepare(string target, string temporary, byte[] expected)
         {
             Verify(target, expected);
@@ -35,14 +72,12 @@ namespace DTech.LinkGuard.Editor
 #elif UNITY_EDITOR_LINUX
             if (Chmod(temporary, ReadUnixMode(target) & 0xFFF) != 0)
                 throw MetadataError("Set staging permissions");
-#elif UNITY_EDITOR_WIN
-            if (!Capture(temporary).SequenceEqual(expected))
-                CopyWindowsDacl(target, temporary);
-#else
+#elif !UNITY_EDITOR_WIN
             throw new PlatformNotSupportedException("Safe file permissions are unavailable.");
 #endif
             // Refuse a replacement if ownership, permissions, ACLs or other security attributes
-            // cannot be reproduced. This runs while the staging file is still empty.
+            // cannot be reproduced. An existing target is staged in a private directory on Unix,
+            // or with its security descriptor already applied at creation on Windows.
             Verify(temporary, expected);
         }
 
@@ -85,6 +120,32 @@ namespace DTech.LinkGuard.Editor
 
 #if UNITY_EDITOR_OSX || UNITY_EDITOR_LINUX
         private static readonly Encoding _strictUtf8 = new UTF8Encoding(false, true);
+
+        [DllImport("libc", EntryPoint = "mkdir", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern int MakePrivateDirectory(string path, uint mode);
+
+        [DllImport("libc", EntryPoint = "chmod", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern int Chmod(string path, uint mode);
+
+        [DllImport("libc", EntryPoint = "geteuid")]
+        private static extern uint EffectiveUserId();
+
+        private static void VerifyPrivateDirectory(string path)
+        {
+            byte[] security = ReadUnixSecurity(path);
+#if UNITY_EDITOR_OSX
+            uint owner = BitConverter.ToUInt32(security, 4);
+            bool acl = HasMacAcl(path);
+#else
+            uint owner = BitConverter.ToUInt32(security, 0);
+            bool acl = ReadAttributeNames(path).Any(name => name == "system.posix_acl_access" ||
+                name == "system.posix_acl_default");
+#endif
+            // A previously opened directory descriptor cannot bypass the current search permission.
+            // No file is created until the directory is owner-only and has no inherited ACL.
+            if (owner != EffectiveUserId() || (ReadUnixMode(path) & 0xFFFF) != 0x41C0 || acl)
+                throw new IOException("Could not establish a private staging directory.");
+        }
 
         internal static uint ReadUnixMode(string path)
         {
@@ -156,6 +217,52 @@ namespace DTech.LinkGuard.Editor
             return buffer;
         }
 
+        private static void ClearInheritedDirectoryAccess(string directory)
+        {
+            if (!HasMacAcl(directory))
+                return;
+            IntPtr acl = CreateMacAcl(0);
+            if (acl == IntPtr.Zero)
+                throw MetadataError("Create empty staging ACL");
+            try
+            {
+                if (SetMacAcl(directory, 0x100, acl) != 0) // ACL_TYPE_EXTENDED
+                    throw MetadataError("Clear inherited staging ACL");
+            }
+            finally
+            {
+                FreeMacAcl(acl);
+            }
+        }
+
+        private static bool HasMacAcl(string path)
+        {
+            // An explicitly empty ACL still has a filesec descriptor. Use the ACL API to
+            // distinguish actual access entries from the empty descriptor left by acl_set_file.
+            IntPtr acl = GetMacAcl(path, 0x100); // ACL_TYPE_EXTENDED
+            if (acl != IntPtr.Zero)
+            {
+                FreeMacAcl(acl);
+                return true;
+            }
+
+            if (Marshal.GetLastWin32Error() == 2) // ENOENT: no extended ACL
+                return false;
+            throw MetadataError("Read staging directory ACL");
+        }
+
+        [DllImport("libc", EntryPoint = "acl_get_link_np", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetMacAcl(string path, int type);
+
+        [DllImport("libc", EntryPoint = "acl_init", SetLastError = true)]
+        private static extern IntPtr CreateMacAcl(int count);
+
+        [DllImport("libc", EntryPoint = "acl_set_file", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern int SetMacAcl(string path, int type, IntPtr acl);
+
+        [DllImport("libc", EntryPoint = "acl_free")]
+        private static extern int FreeMacAcl(IntPtr acl);
+
         [DllImport("libc", EntryPoint = "getattrlist", CharSet = CharSet.Ansi, SetLastError = true)]
         private static extern int GetMacAttributes(string path, ref MacAttributes attributes,
             [Out] byte[] buffer, UIntPtr size, ulong options);
@@ -202,8 +309,18 @@ namespace DTech.LinkGuard.Editor
         [DllImport("libc", EntryPoint = "statx", CharSet = CharSet.Ansi, SetLastError = true)]
         private static extern int StatLinux(int directory, string path, int flags, uint mask, [Out] byte[] result);
 
-        [DllImport("libc", EntryPoint = "chmod", CharSet = CharSet.Ansi, SetLastError = true)]
-        private static extern int Chmod(string path, uint mode);
+        private static void ClearInheritedDirectoryAccess(string directory)
+        {
+            foreach (string name in ReadAttributeNames(directory))
+            {
+                if ((name == "system.posix_acl_access" || name == "system.posix_acl_default") &&
+                    RemoveLinuxAttribute(directory, name) != 0)
+                    throw MetadataError("Clear inherited staging ACL");
+            }
+        }
+
+        [DllImport("libc", EntryPoint = "lremovexattr", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern int RemoveLinuxAttribute(string path, string name);
 
         [DllImport("libc", EntryPoint = "llistxattr", CharSet = CharSet.Ansi, SetLastError = true)]
         private static extern long ListAttributes(string path, [Out] byte[] buffer, UIntPtr size);
@@ -215,9 +332,6 @@ namespace DTech.LinkGuard.Editor
         private const uint WindowsDaclInformation = 0x4;
         private const uint WindowsLabelInformation = 0x10;
         private const uint WindowsSecurityInformation = 0x3 | WindowsDaclInformation | WindowsLabelInformation;
-        private const ushort WindowsDaclProtected = 0x1000;
-        private const uint WindowsProtectDacl = 0x80000000;
-        private const uint WindowsUnprotectDacl = 0x20000000;
 
         private static byte[] ReadWindowsSecurity(string path)
         {
@@ -242,38 +356,45 @@ namespace DTech.LinkGuard.Editor
             }
         }
 
-        private static void CopyWindowsDacl(string source, string target)
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowsSecurityAttributes
         {
-            uint error = GetWindowsSecurity(source, WindowsFileObject, WindowsDaclInformation,
-                out _, out _, out IntPtr dacl, out _, out IntPtr descriptor);
-            if (error != 0)
-                throw new IOException($"Read file ACL failed (OS error {error}).");
+            public uint length;
+            public IntPtr descriptor;
+            [MarshalAs(UnmanagedType.Bool)] public bool inheritHandle;
+        }
+
+        private static void CreateWindowsStage(string path, byte[] descriptor)
+        {
+            GCHandle pinned = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
             try
             {
-                uint protection = (Marshal.ReadInt16(descriptor, 2) & WindowsDaclProtected) != 0
-                    ? WindowsProtectDacl : WindowsUnprotectDacl;
-                // Only copy the DACL. If the owner, group or mandatory integrity label of the
-                // staging file differs, verification refuses to write instead of relabeling the file.
-                error = SetWindowsSecurity(target, WindowsFileObject,
-                    WindowsDaclInformation | protection, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
-                if (error != 0)
-                    throw new IOException($"Copy file ACL failed (OS error {error}).");
+                var attributes = new WindowsSecurityAttributes
+                {
+                    length = (uint)Marshal.SizeOf<WindowsSecurityAttributes>(),
+                    descriptor = pinned.AddrOfPinnedObject(),
+                };
+                // CREATE_NEW and the supplied security descriptor are part of the same OS operation.
+                using var handle = CreateWindowsFile(path, 0x40000000, 0, ref attributes, 1, 0x80, IntPtr.Zero);
+                if (handle.IsInvalid)
+                    throw MetadataError("Create secure staging file");
             }
             finally
             {
-                FreeWindowsMemory(descriptor);
+                pinned.Free();
             }
         }
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true,
+            ExactSpelling = true)]
+        private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateWindowsFile(
+            string path, uint access, uint sharing, ref WindowsSecurityAttributes attributes,
+            uint disposition, uint flags, IntPtr template);
 
         [DllImport("advapi32.dll", EntryPoint = "GetNamedSecurityInfoW", CharSet = CharSet.Unicode,
             ExactSpelling = true)]
         private static extern uint GetWindowsSecurity(string path, uint objectType, uint information,
             out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
-
-        [DllImport("advapi32.dll", EntryPoint = "SetNamedSecurityInfoW", CharSet = CharSet.Unicode,
-            ExactSpelling = true)]
-        private static extern uint SetWindowsSecurity(string path, uint objectType, uint information,
-            IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
 
         [DllImport("advapi32.dll", EntryPoint = "GetSecurityDescriptorLength", ExactSpelling = true)]
         private static extern uint GetWindowsSecurityLength(IntPtr descriptor);

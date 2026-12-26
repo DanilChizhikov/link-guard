@@ -324,15 +324,16 @@ namespace DTech.LinkGuard.Editor
             validatePath();
             byte[] security = original == null ? null : BatchFilePermissions.ReadWritable(target);
 
-            // Hidden sibling files are ignored by Unity and stay on the target filesystem.
-            string temporary = Path.Combine(directory, $".linkguard-{Guid.NewGuid():N}.tmp");
+            // Use private staging for existing files so an observer cannot retain an open
+            // descriptor to an empty, more permissive file before its permissions are applied.
+            string privateDirectory = security == null ? null :
+                BatchFilePermissions.CreatePrivateStagingDirectory(directory);
+            string temporary = Path.Combine(privateDirectory ?? directory, $".linkguard-{Guid.NewGuid():N}.tmp");
             bool created = false;
             try
             {
-                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    created = true;
-                }
+                BatchFilePermissions.CreateEmptyStage(temporary, security);
+                created = true;
                 if (security != null)
                     BatchFilePermissions.Prepare(target, temporary, security);
 
@@ -370,6 +371,9 @@ namespace DTech.LinkGuard.Editor
             {
                 if (created)
                     File.Delete(temporary);
+                // Recovery files must remain available after a failed commit or verification.
+                if (privateDirectory != null && Directory.GetFileSystemEntries(privateDirectory).Length == 0)
+                    Directory.Delete(privateDirectory);
             }
         }
 

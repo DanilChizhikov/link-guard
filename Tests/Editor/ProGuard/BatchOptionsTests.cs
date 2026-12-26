@@ -157,7 +157,7 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
                 LinkGuardBatch.WriteFile(report, LinkGuardBatch.ReadSnapshot(path), () => { });
                 Assert.That(report.written, Is.True);
                 Assert.That(File.ReadAllText(path), Is.EqualTo("replacement"));
-                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+                Assert.That(Directory.GetFileSystemEntries(directory), Is.EqualTo(new[] { path }));
             });
         }
 
@@ -177,7 +177,7 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
                     Assert.That(report.written, Is.False);
                     Assert.That(File.ReadAllText(path), Is.EqualTo("original"));
                     Assert.That(File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly), Is.True);
-                    Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+                    Assert.That(Directory.GetFileSystemEntries(directory), Is.EqualTo(new[] { path }));
                 }
                 finally
                 {
@@ -203,7 +203,11 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
                 {
                     if (++checks != 3)
                         return;
-                    string staged = Directory.GetFiles(directory, ".linkguard-*.tmp").Single();
+                    string staged = Directory.GetFiles(directory, ".linkguard-*.tmp", SearchOption.AllDirectories)
+                        .Single();
+                    string stagingDirectory = Path.GetDirectoryName(staged);
+                    Assert.That(stagingDirectory, Is.Not.EqualTo(directory));
+                    Assert.That(BatchFilePermissions.ReadUnixMode(stagingDirectory) & 0xFFF, Is.EqualTo(0x1C0));
                     Assert.That(BatchFilePermissions.ReadUnixMode(staged) & 0xFFF, Is.EqualTo(ownerReadWrite));
                     Assert.That(File.ReadAllText(staged), Is.EqualTo("generated"));
                 });
@@ -235,7 +239,7 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
                 Assert.That(report.written, Is.False);
                 Assert.That(File.ReadAllText(path), Is.EqualTo("original"));
                 Assert.That(BatchFilePermissions.ReadUnixMode(path) & 0xFFF, Is.EqualTo(groupRead));
-                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+                Assert.That(Directory.GetFileSystemEntries(directory), Is.EqualTo(new[] { path }));
             });
         }
 
@@ -295,7 +299,7 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
                 }));
                 Assert.That(report.written, Is.False);
                 Assert.That(File.ReadAllText(path), Is.EqualTo("concurrent change"));
-                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+                Assert.That(Directory.GetFileSystemEntries(directory), Is.EqualTo(new[] { path }));
             });
         }
 
@@ -317,7 +321,7 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
                     }));
                 Assert.That(report.written, Is.False);
                 Assert.That(File.ReadAllText(path), Is.EqualTo("original"));
-                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+                Assert.That(Directory.GetFileSystemEntries(directory), Is.EqualTo(new[] { path }));
             });
         }
 
