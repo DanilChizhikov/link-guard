@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Provider-neutral Unity batchmode interface for coding agents and CI: assembly scanning, link.xml generation, merge, sync, validation and ProGuard preview, with JSON reports, exit codes and explicit opt-in to write or overwrite generated files.
+
 ## [1.4.0] - 2026-07-23
 
 ### Added
