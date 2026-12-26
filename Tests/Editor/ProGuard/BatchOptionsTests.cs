@@ -86,6 +86,195 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
             StringAssert.Contains("dispose failed", report.message);
         }
 
+        [TestCase("generate")]
+        [TestCase("unknown")]
+        public void InvalidCommand_ProducesRequestedJsonFile(string command)
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "result.json");
+                BatchReport report = LinkGuardBatch.ExecuteWithReport(new[]
+                {
+                    "-linkGuardCommand", command, "-linkGuardReport", path,
+                });
+                Assert.That(report.success, Is.False);
+                BatchReport saved = UnityEngine.JsonUtility.FromJson<BatchReport>(File.ReadAllText(path));
+                Assert.That(saved.command, Is.EqualTo(command));
+                Assert.That(saved.buildTarget, Is.Not.Empty);
+                Assert.That(saved.success, Is.False);
+                Assert.That(saved.written, Is.False);
+                Assert.That(saved.message, Is.Not.Empty);
+            });
+        }
+
+        [Test]
+        public void InvalidArguments_ProduceJsonButAmbiguousReportPathsAreRejected()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "result.json");
+                BatchReport invalid = LinkGuardBatch.ExecuteWithReport(new[]
+                {
+                    "-linkGuardCommand", "-linkGuardReport", path,
+                });
+                Assert.That(invalid.success, Is.False);
+                Assert.That(File.Exists(path), Is.True);
+
+                string first = Path.Combine(directory, "first.json");
+                string second = Path.Combine(directory, "second.json");
+                BatchReport duplicate = LinkGuardBatch.ExecuteWithReport(new[]
+                {
+                    "-linkGuardCommand", "scan", "-linkGuardReport", first, "-linkGuardReport", second,
+                });
+                Assert.That(duplicate.success, Is.False);
+                Assert.That(File.Exists(first), Is.False);
+                Assert.That(File.Exists(second), Is.False);
+
+                string previous = File.ReadAllText(path);
+                BatchReport exists = LinkGuardBatch.ExecuteWithReport(new[]
+                {
+                    "-linkGuardCommand", "help", "-linkGuardReport", path,
+                });
+                Assert.That(exists.success, Is.False);
+                Assert.That(File.ReadAllText(path), Is.EqualTo(previous));
+            });
+        }
+
+        [Test]
+        public void BatchWrite_CreatesAndReplacesFilesWithoutLeavingTemporaryFiles()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "link.xml");
+                var report = new BatchReport { outputPath = path, content = "first" };
+                LinkGuardBatch.WriteFile(report, null, () => { });
+                Assert.That(report.written, Is.True);
+                Assert.That(File.ReadAllText(path), Is.EqualTo("first"));
+
+                report.content = "replacement";
+                report.written = false;
+                LinkGuardBatch.WriteFile(report, LinkGuardBatch.ReadSnapshot(path), () => { });
+                Assert.That(report.written, Is.True);
+                Assert.That(File.ReadAllText(path), Is.EqualTo("replacement"));
+                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+            });
+        }
+
+        [Test]
+        public void ExclusiveMove_ExistingTargetIsNotOverwritten()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string source = Path.Combine(directory, "pending");
+                string target = Path.Combine(directory, "target");
+                File.WriteAllText(source, "generated");
+                File.WriteAllText(target, "competitor");
+
+                Assert.Throws<IOException>(() => BatchFileCommit.MoveNew(source, target));
+                Assert.That(File.ReadAllText(source), Is.EqualTo("generated"));
+                Assert.That(File.ReadAllText(target), Is.EqualTo("competitor"));
+            });
+        }
+
+        [Test]
+        public void AtomicReplace_RetainsTheActualReplacedContents()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string source = Path.Combine(directory, "pending");
+                string target = Path.Combine(directory, "target");
+                File.WriteAllText(source, "generated");
+                File.WriteAllText(target, "competitor");
+
+                string recovery = BatchFileCommit.Replace(source, target);
+                Assert.That(File.ReadAllText(target), Is.EqualTo("generated"));
+                Assert.That(File.ReadAllText(recovery), Is.EqualTo("competitor"));
+            });
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void BatchWrite_ConcurrentTargetChangeDoesNotOverwriteFile(bool exists)
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "link.xml");
+                if (exists)
+                    File.WriteAllText(path, "original");
+                byte[] original = LinkGuardBatch.ReadSnapshot(path);
+                var report = new BatchReport { outputPath = path, content = "generated" };
+
+                int checks = 0;
+                Assert.Throws<IOException>(() => LinkGuardBatch.WriteFile(report, original, () =>
+                {
+                    if (++checks == 3)
+                        File.WriteAllText(path, "concurrent change");
+                }));
+                Assert.That(report.written, Is.False);
+                Assert.That(File.ReadAllText(path), Is.EqualTo("concurrent change"));
+                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+            });
+        }
+
+        [Test]
+        public void BatchWrite_FailureBeforeCommitPreservesOriginal()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "link.xml");
+                File.WriteAllText(path, "original");
+                var report = new BatchReport { outputPath = path, content = "generated" };
+
+                int checks = 0;
+                Assert.Throws<IOException>(() => LinkGuardBatch.WriteFile(report,
+                    LinkGuardBatch.ReadSnapshot(path), () =>
+                    {
+                        if (++checks == 3)
+                            throw new IOException("Commit failed.");
+                    }));
+                Assert.That(report.written, Is.False);
+                Assert.That(File.ReadAllText(path), Is.EqualTo("original"));
+                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+            });
+        }
+
+        [Test]
+        public void Proguard_ImportFailurePreservesFileWriteStatus()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                var report = new BatchReport
+                {
+                    outputPath = Path.Combine(directory, "proguard-user.txt"),
+                    content = "rules",
+                    fileChanged = true,
+                    settingsChanged = true,
+                };
+                Assert.Throws<IOException>(() => LinkGuardBatch.ApplyProguard(report, () => true, () =>
+                {
+                    LinkGuardBatch.WriteFile(report, null, () => { });
+                    throw new IOException("Asset import failed.");
+                }));
+                Assert.That(report.settingsWritten, Is.True);
+                Assert.That(report.written, Is.True);
+                Assert.That(File.ReadAllText(report.outputPath), Is.EqualTo("rules"));
+            });
+        }
+
+        private static void WithTemporaryDirectory(Action<string> action)
+        {
+            string directory = Path.Combine(Path.GetTempPath(), $"linkguard-test-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(directory);
+            try
+            {
+                action(directory);
+            }
+            finally
+            {
+                Directory.Delete(directory, true);
+            }
+        }
+
         private sealed class FailingWriter : StringWriter
         {
             public override void Flush() => throw new IOException("flush failed");

@@ -21,32 +21,38 @@ namespace DTech.LinkGuard.Editor
                 return;
             }
 
+            BatchReport report = ExecuteWithReport(Environment.GetCommandLineArgs());
+            Debug.Log(ReportPrefix + JsonUtility.ToJson(report));
+            EditorApplication.Exit(report.success ? 0 : 1);
+        }
+
+        internal static BatchReport ExecuteWithReport(string[] arguments)
+        {
             BatchReport report;
             StreamWriter writer = null;
             try
             {
-                string[] arguments = Environment.GetCommandLineArgs();
-                BatchOptions options = BatchOptions.Parse(arguments);
-                // Reserve a new report file before changing any asset, if requested.
-                if (options.ReportPath != null)
-                {
-                    writer = OpenReport(options.ReportPath);
-                }
+                // Reserve an unambiguous report path even if the rest of the command is invalid.
+                string path = BatchOptions.ParseReportPath(arguments);
+                if (path != null)
+                    writer = OpenReport(path);
 
                 report = Execute(arguments);
             }
             catch (Exception exception)
             {
-                report = new BatchReport { success = false, message = exception.Message };
+                report = new BatchReport
+                {
+                    success = false,
+                    buildTarget = EditorUserBuildSettings.activeBuildTarget.ToString(),
+                    message = exception.Message,
+                };
             }
 
             if (writer != null)
-            {
                 WriteReport(report, writer);
-            }
 
-            Debug.Log(ReportPrefix + JsonUtility.ToJson(report));
-            EditorApplication.Exit(report.success ? 0 : 1);
+            return report;
         }
 
         private static StreamWriter OpenReport(string path)
@@ -100,9 +106,19 @@ namespace DTech.LinkGuard.Editor
             BatchReport report = new() { buildTarget = EditorUserBuildSettings.activeBuildTarget.ToString() };
             try
             {
-                BatchOptions options = BatchOptions.Parse(arguments);
+                BatchOptions options = BatchOptions.ParseArguments(arguments);
                 report.command = options.Command;
                 report.preview = !options.Apply;
+                options.Validate();
+
+                // Capture the target before any command that derives new content from the current file.
+                string target = options.Command == "proguard" ? ProGuardWriter.DefaultPath : LinkXmlWriter.DefaultPath;
+                byte[] original = null;
+                if (options.Apply)
+                {
+                    EnsureSafeTarget(target);
+                    original = ReadSnapshot(target);
+                }
 
                 switch (options.Command)
                 {
@@ -132,7 +148,7 @@ namespace DTech.LinkGuard.Editor
 
                 if (options.Apply && report.success && report.changed)
                 {
-                    Write(options, report);
+                    Write(options, report, original);
                 }
             }
             catch (Exception exception)
@@ -260,31 +276,122 @@ namespace DTech.LinkGuard.Editor
             report.changed = report.fileChanged = !File.Exists(path) || File.ReadAllText(path) != content;
         }
 
-        private static void Write(BatchOptions options, BatchReport report)
+        private static void Write(BatchOptions options, BatchReport report, byte[] original)
         {
             if (report.outputPath != LinkXmlWriter.DefaultPath && report.outputPath != ProGuardWriter.DefaultPath)
                 throw new InvalidOperationException("Unsupported output path.");
 
-            if (NeedsOverwrite(report.fileChanged, File.Exists(report.outputPath), options.Overwrite))
+            if (NeedsOverwrite(report.fileChanged, original != null, options.Overwrite))
                 throw new InvalidOperationException("Target exists. Review preview, then use -linkGuardOverwrite with -linkGuardApply.");
 
-            EnsureNoSymlink(report.outputPath);
-            EnsureNoSymlink(report.outputPath + ".meta");
+            EnsureSafeTarget(report.outputPath);
+            VerifySnapshot(report.outputPath, original);
             if (report.outputPath == ProGuardWriter.DefaultPath)
             {
                 EnsureNoSymlink(ProGuardBuildSettings.ProjectSettingsAssetPath);
-                ApplyProguard(report, ProGuardBuildSettings.EnableCustomProguardFile, () =>
-                {
-                    // Absolute path prevents the existing writer toggling Player Settings a second time.
-                    if (!ProGuardWriter.Write(report.content, Path.GetFullPath(report.outputPath)))
-                        throw new InvalidOperationException("Could not write ProGuard rules.");
-                });
+                ApplyProguard(report, ProGuardBuildSettings.EnableCustomProguardFile,
+                    () => WriteAsset(report, original));
             }
             else
             {
-                LinkXmlWriter.Write(report.content, report.outputPath);
-                report.written = true;
+                WriteAsset(report, original);
             }
+        }
+
+        private static void WriteAsset(BatchReport report, byte[] original)
+        {
+            WriteFile(report, original, () => EnsureSafeTarget(report.outputPath));
+            // The report must already record the committed file if Unity import subsequently fails.
+            AssetDatabase.ImportAsset(report.outputPath, ImportAssetOptions.ForceUpdate);
+        }
+
+        internal static byte[] ReadSnapshot(string path)
+        {
+            try
+            {
+                return File.ReadAllBytes(path);
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
+        internal static void WriteFile(BatchReport report, byte[] original, Action validatePath)
+        {
+            string target = Path.GetFullPath(report.outputPath);
+            string directory = Path.GetDirectoryName(target);
+            validatePath();
+            Directory.CreateDirectory(directory);
+            validatePath();
+
+            // Hidden sibling files are ignored by Unity and stay on the target filesystem.
+            string temporary = Path.Combine(directory, $".linkguard-{Guid.NewGuid():N}.tmp");
+            bool created = false;
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    byte[] bytes = System.Text.Encoding.UTF8.GetBytes(report.content);
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+
+                validatePath();
+                VerifySnapshot(target, original);
+
+                if (original == null)
+                {
+                    BatchFileCommit.MoveNew(temporary, target);
+                    report.written = true;
+                }
+                else
+                {
+                    string recovery = BatchFileCommit.Replace(temporary, target);
+                    report.written = true;
+                    // An exchange puts the old file at the temporary path; never delete it on failure.
+                    if (string.Equals(recovery, temporary, StringComparison.Ordinal))
+                        created = false;
+                    VerifyAndRemoveRecovery(original, recovery);
+                }
+            }
+            finally
+            {
+                if (created)
+                    File.Delete(temporary);
+            }
+        }
+
+        private static void VerifyAndRemoveRecovery(byte[] original, string recovery)
+        {
+            // A change in the final race before replacement must not lose the competing content.
+            // Keep both versions instead of risking a second destructive replacement.
+            try
+            {
+                if (!original.SequenceEqual(File.ReadAllBytes(recovery)))
+                    throw new IOException("Target changed during replacement.");
+                File.Delete(recovery);
+            }
+            catch (Exception exception)
+            {
+                throw new IOException($"Replacement committed; review the recovery file '{recovery}'. " +
+                    exception.Message, exception);
+            }
+        }
+
+        private static void VerifySnapshot(string target, byte[] original)
+        {
+            byte[] current = ReadSnapshot(target);
+            if ((original == null) != (current == null) ||
+                (original != null && !original.SequenceEqual(current)))
+            {
+                throw new IOException("Target changed during generation. Run preview again before applying.");
+            }
+        }
+
+        private static void EnsureSafeTarget(string path)
+        {
+            EnsureNoSymlink(path);
+            EnsureNoSymlink(path + ".meta");
         }
 
         internal static bool NeedsOverwrite(bool fileChanged, bool fileExists, bool overwrite)

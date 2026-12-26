@@ -15,7 +15,33 @@ namespace DTech.LinkGuard.Editor
 
         public static BatchOptions Parse(string[] arguments)
         {
-            var options = new BatchOptions();
+            BatchOptions options = ParseArguments(arguments);
+            options.Validate();
+            return options;
+        }
+
+        internal static string ParseReportPath(string[] arguments)
+        {
+            string path = null;
+            for (int i = 0; i < arguments.Length; i++)
+            {
+                if (arguments[i] != "-linkGuardReport")
+                    continue;
+
+                if (path != null)
+                    throw new ArgumentException("Specify at most one report path.");
+
+                path = ReadValue(arguments, ref i);
+                if (!path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Report path must end with .json.");
+            }
+
+            return path;
+        }
+
+        internal static BatchOptions ParseArguments(string[] arguments)
+        {
+            var options = new BatchOptions { ReportPath = ParseReportPath(arguments) };
             bool commandSeen = false;
             for (int i = 0; i < arguments.Length; i++)
             {
@@ -30,11 +56,7 @@ namespace DTech.LinkGuard.Editor
                         commandSeen = true;
                         break;
                     case "-linkGuardReport":
-                        if (options.ReportPath != null)
-                            throw new ArgumentException("Specify at most one report path.");
-                        options.ReportPath = ReadValue(arguments, ref i);
-                        if (!options.ReportPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                            throw new ArgumentException("Report path must end with .json.");
+                        ReadValue(arguments, ref i);
                         break;
                     case "-linkGuardApply":
                         options.Apply = true;
@@ -60,15 +82,20 @@ namespace DTech.LinkGuard.Editor
                 }
             }
 
-            switch (options.Command)
+            return options;
+        }
+
+        internal void Validate()
+        {
+            switch (Command)
             {
                 case "help":
                 case "scan":
-                    if (options.Apply)
+                    if (Apply)
                         throw new ArgumentException("This command is read-only.");
                     break;
                 case "generate":
-                    if (options.Assemblies.Count == 0)
+                    if (Assemblies.Count == 0)
                         throw new ArgumentException("Generate requires at least one -linkGuardAssembly.");
                     break;
                 case "merge":
@@ -77,17 +104,15 @@ namespace DTech.LinkGuard.Editor
                 case "proguard":
                     break;
                 default:
-                    throw new ArgumentException("Unknown Link Guard command: " + options.Command);
+                    throw new ArgumentException("Unknown Link Guard command: " + Command);
             }
 
-            if (options.Overwrite && !options.Apply)
+            if (Overwrite && !Apply)
                 throw new ArgumentException("-linkGuardOverwrite requires -linkGuardApply.");
-            if (options.Assemblies.Count > 0 && options.Command != "generate")
+            if (Assemblies.Count > 0 && Command != "generate")
                 throw new ArgumentException("-linkGuardAssembly is only supported by generate.");
-            if ((options.IncludeExternal || options.Scopes.Count > 0) && options.Command != "sync")
+            if ((IncludeExternal || Scopes.Count > 0) && Command != "sync")
                 throw new ArgumentException("Scope options are only supported by sync.");
-
-            return options;
         }
 
         private static string ReadValue(string[] arguments, ref int index)
