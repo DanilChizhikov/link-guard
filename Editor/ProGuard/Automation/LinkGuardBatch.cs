@@ -322,6 +322,7 @@ namespace DTech.LinkGuard.Editor
             validatePath();
             Directory.CreateDirectory(directory);
             validatePath();
+            byte[] security = original == null ? null : BatchFilePermissions.ReadWritable(target);
 
             // Hidden sibling files are ignored by Unity and stay on the target filesystem.
             string temporary = Path.Combine(directory, $".linkguard-{Guid.NewGuid():N}.tmp");
@@ -331,6 +332,12 @@ namespace DTech.LinkGuard.Editor
                 using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     created = true;
+                }
+                if (security != null)
+                    BatchFilePermissions.Prepare(target, temporary, security);
+
+                using (var stream = new FileStream(temporary, FileMode.Open, FileAccess.Write, FileShare.None))
+                {
                     byte[] bytes = System.Text.Encoding.UTF8.GetBytes(report.content);
                     stream.Write(bytes, 0, bytes.Length);
                     stream.Flush(true);
@@ -338,6 +345,11 @@ namespace DTech.LinkGuard.Editor
 
                 validatePath();
                 VerifySnapshot(target, original);
+                if (security != null)
+                {
+                    BatchFilePermissions.Verify(target, security);
+                    BatchFilePermissions.Verify(temporary, security);
+                }
 
                 if (original == null)
                 {
@@ -351,7 +363,7 @@ namespace DTech.LinkGuard.Editor
                     // An exchange puts the old file at the temporary path; never delete it on failure.
                     if (string.Equals(recovery, temporary, StringComparison.Ordinal))
                         created = false;
-                    VerifyAndRemoveRecovery(original, recovery);
+                    VerifyAndRemoveRecovery(original, security, recovery);
                 }
             }
             finally
@@ -361,7 +373,7 @@ namespace DTech.LinkGuard.Editor
             }
         }
 
-        private static void VerifyAndRemoveRecovery(byte[] original, string recovery)
+        private static void VerifyAndRemoveRecovery(byte[] original, byte[] security, string recovery)
         {
             // A change in the final race before replacement must not lose the competing content.
             // Keep both versions instead of risking a second destructive replacement.
@@ -369,6 +381,7 @@ namespace DTech.LinkGuard.Editor
             {
                 if (!original.SequenceEqual(File.ReadAllBytes(recovery)))
                     throw new IOException("Target changed during replacement.");
+                BatchFilePermissions.Verify(recovery, security);
                 File.Delete(recovery);
             }
             catch (Exception exception)

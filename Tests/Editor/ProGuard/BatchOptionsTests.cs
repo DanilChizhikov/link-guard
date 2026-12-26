@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using NUnit.Framework;
 
 namespace DTech.LinkGuard.Editor.ProGuard.Tests
@@ -159,6 +160,88 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
                 Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
             });
         }
+
+        [Test]
+        public void BatchWrite_ReadOnlyTargetIsNotChanged()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "link.xml");
+                File.WriteAllText(path, "original");
+                File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+                try
+                {
+                    var report = new BatchReport { outputPath = path, content = "generated" };
+                    Assert.Throws<IOException>(() => LinkGuardBatch.WriteFile(report,
+                        LinkGuardBatch.ReadSnapshot(path), () => { }));
+                    Assert.That(report.written, Is.False);
+                    Assert.That(File.ReadAllText(path), Is.EqualTo("original"));
+                    Assert.That(File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly), Is.True);
+                    Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+                }
+                finally
+                {
+                    File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+                }
+            });
+        }
+
+#if UNITY_EDITOR_OSX || UNITY_EDITOR_LINUX
+        [Test]
+        public void BatchWrite_RestrictiveModeIsPreservedDuringStagingAndReplacement()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "link.xml");
+                File.WriteAllText(path, "original");
+                const uint ownerReadWrite = 0x180; // 0600
+                Assert.That(SetTestMode(path, ownerReadWrite), Is.Zero);
+                var report = new BatchReport { outputPath = path, content = "generated" };
+
+                int checks = 0;
+                LinkGuardBatch.WriteFile(report, LinkGuardBatch.ReadSnapshot(path), () =>
+                {
+                    if (++checks != 3)
+                        return;
+                    string staged = Directory.GetFiles(directory, ".linkguard-*.tmp").Single();
+                    Assert.That(BatchFilePermissions.ReadUnixMode(staged) & 0xFFF, Is.EqualTo(ownerReadWrite));
+                    Assert.That(File.ReadAllText(staged), Is.EqualTo("generated"));
+                });
+                Assert.That(report.written, Is.True);
+                Assert.That(File.ReadAllText(path), Is.EqualTo("generated"));
+                Assert.That(BatchFilePermissions.ReadUnixMode(path) & 0xFFF, Is.EqualTo(ownerReadWrite));
+            });
+        }
+
+        [Test]
+        public void BatchWrite_ConcurrentPermissionChangeRefusesReplacement()
+        {
+            WithTemporaryDirectory(directory =>
+            {
+                string path = Path.Combine(directory, "link.xml");
+                File.WriteAllText(path, "original");
+                const uint ownerReadWrite = 0x180; // 0600
+                const uint groupRead = 0x1A0; // 0640
+                Assert.That(SetTestMode(path, ownerReadWrite), Is.Zero);
+                var report = new BatchReport { outputPath = path, content = "generated" };
+
+                int checks = 0;
+                Assert.Throws<IOException>(() => LinkGuardBatch.WriteFile(report,
+                    LinkGuardBatch.ReadSnapshot(path), () =>
+                    {
+                        if (++checks == 3)
+                            Assert.That(SetTestMode(path, groupRead), Is.Zero);
+                    }));
+                Assert.That(report.written, Is.False);
+                Assert.That(File.ReadAllText(path), Is.EqualTo("original"));
+                Assert.That(BatchFilePermissions.ReadUnixMode(path) & 0xFFF, Is.EqualTo(groupRead));
+                Assert.That(Directory.GetFiles(directory), Is.EqualTo(new[] { path }));
+            });
+        }
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "chmod", SetLastError = true)]
+        private static extern int SetTestMode(string path, uint mode);
+#endif
 
         [Test]
         public void ExclusiveMove_ExistingTargetIsNotOverwritten()
