@@ -30,6 +30,7 @@ shrinker — the native-side counterpart of `link.xml`.
     - [Custom SDK Groups](#custom-sdk-groups)
     - [Custom Merge Providers](#custom-merge-providers)
     - [Zenject Module](#zenject-module)
+    - [Package updates](#package-updates)
     - [Using Link Guard with coding agents or CI](#using-link-guard-with-coding-agents-or-ci)
     - [ProGuard Rules](#proguard-rules)
 - [License](#license)
@@ -364,6 +365,10 @@ internal sealed class ZenjectLinkXmlBuildHook : IPreprocessBuildWithReport
 `ZenjectLinkXmlPatcher.Patch(linkXmlPath)` loads the existing `link.xml` (or creates one), runs the same scan
 as the toolbar button, and writes the merged document back. It does not show any dialogs and does not register
 itself as a build callback — opt in from your own build script.
+
+### Package updates
+
+Open **Tools → DTech → Link Guard → Check Update** to check for compatible stable releases and read their release notes. The Editor checks once per session for direct installations from the official Git repository or a configured registry. Choose **Update** to install, **Skip Version** to suppress that release, or **Skip Always** to disable automatic prompts; manual checks remain available and **Enable automatic checks** resets the preference. Git releases are checked against the tagged package manifest and Unity version; registry releases use Package Manager's compatibility information. Local, embedded and Assets installations must be updated manually.
 
 ### Using Link Guard with coding agents or CI
 
