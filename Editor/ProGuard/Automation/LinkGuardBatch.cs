@@ -30,27 +30,69 @@ namespace DTech.LinkGuard.Editor
                 // Reserve a new report file before changing any asset, if requested.
                 if (options.ReportPath != null)
                 {
-                    writer = new StreamWriter(new FileStream(options.ReportPath, FileMode.CreateNew, FileAccess.Write));
+                    writer = OpenReport(options.ReportPath);
                 }
 
                 report = Execute(arguments);
-                if (writer != null)
-                {
-                    writer.WriteLine(JsonUtility.ToJson(report));
-                    writer.Flush();
-                }
             }
             catch (Exception exception)
             {
                 report = new BatchReport { success = false, message = exception.Message };
             }
-            finally
+
+            if (writer != null)
             {
-                writer?.Dispose();
+                WriteReport(report, writer);
             }
 
             Debug.Log(ReportPrefix + JsonUtility.ToJson(report));
             EditorApplication.Exit(report.success ? 0 : 1);
+        }
+
+        private static StreamWriter OpenReport(string path)
+        {
+            FileStream stream = new(path, FileMode.CreateNew, FileAccess.Write);
+            try
+            {
+                return new StreamWriter(stream);
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }
+
+        internal static void WriteReport(BatchReport report, TextWriter writer)
+        {
+            try
+            {
+                writer.WriteLine(JsonUtility.ToJson(report));
+                writer.Flush();
+            }
+            catch (Exception exception)
+            {
+                MarkReportingFailure(report, exception);
+            }
+            finally
+            {
+                try
+                {
+                    writer.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    MarkReportingFailure(report, exception);
+                }
+            }
+        }
+
+        private static void MarkReportingFailure(BatchReport report, Exception exception)
+        {
+            report.success = false;
+            report.reportingFailed = true;
+            report.message = (string.IsNullOrEmpty(report.message) ? string.Empty : report.message + " ") +
+                "JSON report output failed: " + exception.Message;
         }
 
         internal static BatchReport Execute(string[] arguments)
@@ -156,7 +198,7 @@ namespace DTech.LinkGuard.Editor
             report.message = result.FailureReason;
             report.outputPath = result.OutputPath;
             report.content = result.Xml;
-            report.changed = result.Changed;
+            report.changed = report.fileChanged = result.Changed;
             report.details = result.RemovedAssemblies.Select(name => "removed assembly: " + name)
                 .Concat(result.RemovedTypes.SelectMany(group =>
                     group.TypeNames.Select(type => "removed type: " + group.AssemblyName + " -> " + type)))
@@ -175,7 +217,7 @@ namespace DTech.LinkGuard.Editor
             report.message = result.FailureReason;
             report.outputPath = result.OutputPath;
             report.content = result.Xml;
-            report.changed = result.Changed;
+            report.changed = report.fileChanged = result.Changed;
             report.details = result.AddedAssemblies.Select(name => "added assembly: " + name)
                 .Concat(result.AddedNamespaces.SelectMany(group =>
                     group.Names.Select(name => "added namespace: " + group.AssemblyName + " -> " + name)))
@@ -202,40 +244,74 @@ namespace DTech.LinkGuard.Editor
             const string basePath = "ProjectSettings/LinkGuardProGuardBaseRules.txt";
             string baseRules = File.Exists(basePath) ? File.ReadAllText(basePath) : string.Empty;
             Preview(report, ProGuardWriter.DefaultPath, ProGuardRulesBuilder.Build(entries, baseRules));
+            if (!ProGuardBuildSettings.TryGetCustomProguardFileEnabled(out bool enabled))
+            {
+                throw new InvalidOperationException("Could not verify Custom ProGuard File setting.");
+            }
+
+            report.settingsChanged = !enabled;
+            report.changed = report.fileChanged || report.settingsChanged;
         }
 
         private static void Preview(BatchReport report, string path, string content)
         {
             report.outputPath = path;
             report.content = content;
-            report.changed = !File.Exists(path) || File.ReadAllText(path) != content;
+            report.changed = report.fileChanged = !File.Exists(path) || File.ReadAllText(path) != content;
         }
 
         private static void Write(BatchOptions options, BatchReport report)
         {
-            if (File.Exists(report.outputPath) && !options.Overwrite)
+            if (report.outputPath != LinkXmlWriter.DefaultPath && report.outputPath != ProGuardWriter.DefaultPath)
+                throw new InvalidOperationException("Unsupported output path.");
+
+            if (NeedsOverwrite(report.fileChanged, File.Exists(report.outputPath), options.Overwrite))
                 throw new InvalidOperationException("Target exists. Review preview, then use -linkGuardOverwrite with -linkGuardApply.");
 
             EnsureNoSymlink(report.outputPath);
+            EnsureNoSymlink(report.outputPath + ".meta");
             if (report.outputPath == ProGuardWriter.DefaultPath)
             {
-                // Preserve the existing writer's explicit Player Settings behavior.
-                if (!ProGuardWriter.Write(report.content, report.outputPath))
-                    throw new InvalidOperationException("Could not enable Custom ProGuard File.");
+                EnsureNoSymlink(ProGuardBuildSettings.ProjectSettingsAssetPath);
+                ApplyProguard(report, ProGuardBuildSettings.EnableCustomProguardFile, () =>
+                {
+                    // Absolute path prevents the existing writer toggling Player Settings a second time.
+                    if (!ProGuardWriter.Write(report.content, Path.GetFullPath(report.outputPath)))
+                        throw new InvalidOperationException("Could not write ProGuard rules.");
+                });
             }
             else
             {
                 LinkXmlWriter.Write(report.content, report.outputPath);
+                report.written = true;
             }
-            report.written = true;
+        }
+
+        internal static bool NeedsOverwrite(bool fileChanged, bool fileExists, bool overwrite)
+        {
+            return fileChanged && fileExists && !overwrite;
+        }
+
+        internal static void ApplyProguard(BatchReport report, Func<bool> enableSetting, Action writeFile)
+        {
+            if (report.settingsChanged)
+            {
+                if (!enableSetting())
+                    throw new InvalidOperationException("Could not enable Custom ProGuard File.");
+
+                report.settingsWritten = true;
+            }
+
+            if (report.fileChanged)
+            {
+                writeFile();
+                report.written = true;
+            }
         }
 
         private static void EnsureNoSymlink(string relativePath)
         {
-            // Fixed package destinations only. Do not follow linked directories or files on apply.
-            if (relativePath != LinkXmlWriter.DefaultPath && relativePath != ProGuardWriter.DefaultPath)
-                throw new InvalidOperationException("Unsupported output path.");
-
+            // Call only for fixed package destinations and the associated settings asset.
             string path = Directory.GetCurrentDirectory();
             foreach (string segment in relativePath.Split('/'))
             {

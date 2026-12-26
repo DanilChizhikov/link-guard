@@ -7,7 +7,7 @@ namespace DTech.LinkGuard.Editor.ProGuard
     {
         public const string ProguardUserFilePath = "Assets/Plugins/Android/proguard-user.txt";
 
-        private const string ProjectSettingsAssetPath = "ProjectSettings/ProjectSettings.asset";
+        internal const string ProjectSettingsAssetPath = "ProjectSettings/ProjectSettings.asset";
         private const string UseCustomProguardFileProperty = "useCustomProguardFile";
 
         public static bool IsAndroidTarget()
@@ -20,7 +20,24 @@ namespace DTech.LinkGuard.Editor.ProGuard
             return PlayerSettings.Android.minifyRelease || PlayerSettings.Android.minifyDebug;
         }
 
+        public static bool TryGetCustomProguardFileEnabled(out bool enabled)
+        {
+            return AccessCustomProguardFile(false, out enabled);
+        }
+
         public static bool EnableCustomProguardFile()
+        {
+            if (AccessCustomProguardFile(true, out _))
+            {
+                return true;
+            }
+
+            Debug.LogWarning("[LinkGuard] [proguard] Could not toggle the custom proguard file setting. " +
+                             "Enable 'Custom Proguard File' manually in Player Settings > Publishing Settings.");
+            return false;
+        }
+
+        private static bool AccessCustomProguardFile(bool enable, out bool enabled)
         {
             foreach (Object settings in AssetDatabase.LoadAllAssetsAtPath(ProjectSettingsAssetPath))
             {
@@ -29,26 +46,24 @@ namespace DTech.LinkGuard.Editor.ProGuard
                     continue;
                 }
 
-                SerializedObject serialized = new SerializedObject(settings);
+                using SerializedObject serialized = new SerializedObject(settings);
                 SerializedProperty property = serialized.FindProperty(UseCustomProguardFileProperty);
-
                 if (property == null)
                 {
                     continue;
                 }
 
-                if (property.boolValue)
+                if (enable && !property.boolValue)
                 {
-                    return true;
+                    property.boolValue = true;
+                    serialized.ApplyModifiedProperties();
                 }
 
-                property.boolValue = true;
-                serialized.ApplyModifiedProperties();
+                enabled = property.boolValue;
                 return true;
             }
 
-            Debug.LogWarning("[LinkGuard] [proguard] Could not toggle the custom proguard file setting. " +
-                             "Enable 'Custom Proguard File' manually in Player Settings > Publishing Settings.");
+            enabled = false;
             return false;
         }
     }

@@ -11,6 +11,10 @@ namespace DTech.LinkGuard.Editor
         public bool success = true;
         public bool preview = true;
         public bool changed;
+        public bool fileChanged;
+        public bool settingsChanged;
+        public bool settingsWritten;
+        public bool reportingFailed;
         public bool written;
         public string outputPath;
         public string content;

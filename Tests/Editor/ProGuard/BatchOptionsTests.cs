@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using NUnit.Framework;
 
 namespace DTech.LinkGuard.Editor.ProGuard.Tests
@@ -48,6 +49,47 @@ namespace DTech.LinkGuard.Editor.ProGuard.Tests
             Assert.Throws<ArgumentException>(() => BatchOptions.Parse(new[] { "-linkGuardCommand" }));
             Assert.Throws<ArgumentException>(() => BatchOptions.Parse(new[] { "-linkGuardCommand", "merge", "-linkGuardScope", "*" }));
             Assert.Throws<ArgumentException>(() => BatchOptions.Parse(new[] { "-linkGuardCommand", "scan", "-linkGuardCommand", "merge" }));
+        }
+
+        [Test]
+        public void Proguard_SettingsOnlyApplyDoesNotWriteOrRequireOverwrite()
+        {
+            var report = new BatchReport { changed = true, settingsChanged = true };
+            Assert.That(LinkGuardBatch.NeedsOverwrite(report.fileChanged, true, false), Is.False);
+            bool enabled = false;
+            LinkGuardBatch.ApplyProguard(report, () => enabled = true, () => Assert.Fail("File must not be written."));
+            Assert.That(enabled, Is.True);
+            Assert.That(report.settingsWritten, Is.True);
+            Assert.That(report.written, Is.False);
+        }
+
+        [Test]
+        public void Proguard_ReportsSettingWrittenWhenFileWriteFails()
+        {
+            var report = new BatchReport { changed = true, fileChanged = true, settingsChanged = true };
+            Assert.Throws<IOException>(() => LinkGuardBatch.ApplyProguard(report, () => true,
+                () => throw new IOException("Cannot write file")));
+            Assert.That(report.settingsWritten, Is.True);
+            Assert.That(report.written, Is.False);
+        }
+
+        [Test]
+        public void ReportOutputFailurePreservesActualAssetWrites()
+        {
+            var report = new BatchReport { changed = true, written = true, settingsWritten = true };
+            LinkGuardBatch.WriteReport(report, new FailingWriter());
+            Assert.That(report.success, Is.False);
+            Assert.That(report.reportingFailed, Is.True);
+            Assert.That(report.written, Is.True);
+            Assert.That(report.settingsWritten, Is.True);
+            StringAssert.Contains("flush failed", report.message);
+            StringAssert.Contains("dispose failed", report.message);
+        }
+
+        private sealed class FailingWriter : StringWriter
+        {
+            public override void Flush() => throw new IOException("flush failed");
+            protected override void Dispose(bool disposing) => throw new IOException("dispose failed");
         }
 
         [Test]
