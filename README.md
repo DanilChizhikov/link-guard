@@ -30,6 +30,8 @@ shrinker — the native-side counterpart of `link.xml`.
     - [Custom SDK Groups](#custom-sdk-groups)
     - [Custom Merge Providers](#custom-merge-providers)
     - [Zenject Module](#zenject-module)
+    - [Package updates](#package-updates)
+    - [Using Link Guard with coding agents or CI](#using-link-guard-with-coding-agents-or-ci)
     - [ProGuard Rules](#proguard-rules)
 - [License](#license)
 
@@ -363,6 +365,44 @@ internal sealed class ZenjectLinkXmlBuildHook : IPreprocessBuildWithReport
 `ZenjectLinkXmlPatcher.Patch(linkXmlPath)` loads the existing `link.xml` (or creates one), runs the same scan
 as the toolbar button, and writes the merged document back. It does not show any dialogs and does not register
 itself as a build callback — opt in from your own build script.
+
+### Package updates
+
+Open **Tools → DTech → Link Guard → Check Update** to check for compatible stable releases and read their release notes. The Editor checks once per session for direct installations from the official Git repository or a configured registry. Choose **Update** to install, **Skip Version** to suppress that release, or **Skip Always** to disable automatic prompts; manual checks remain available and **Enable automatic checks** resets the preference. Git releases are checked against the tagged package manifest and Unity version; registry releases use Package Manager's compatibility information. Local, embedded and Assets installations must be updated manually.
+
+### Using Link Guard with coding agents or CI
+
+Claude, Codex, DeepSeek and any other agent with access to a local Unity project can use the same batch command; no provider API or plugin is required. Use a **closed Unity project or a disposable copy** (Unity cannot open the same project twice), and the Editor version specified by its `ProjectSettings/ProjectVersion.txt`. Run the executable directly, not Unity Hub. On macOS:
+
+```bash
+"/Applications/Unity/Hub/Editor/<version>/Unity.app/Contents/MacOS/Unity" \
+  -batchmode -nographics -projectPath "/path/to/project" \
+  -executeMethod DTech.LinkGuard.Editor.LinkGuardBatch.Run \
+  -linkGuardCommand scan -logFile "/tmp/linkguard.log"
+```
+
+On Windows (PowerShell):
+
+```powershell
+& "C:\Program Files\Unity\Hub\Editor\<version>\Editor\Unity.exe" `
+  -batchmode -nographics -projectPath "C:\path\to\project" `
+  -executeMethod DTech.LinkGuard.Editor.LinkGuardBatch.Run `
+  -linkGuardCommand scan -logFile "$env:TEMP\linkguard.log"
+```
+
+For a reliable machine-readable file, add `-linkGuardReport "/path/to/new-report.json"` (parent directory must exist; the file must not already exist). Without this option, read the single log line beginning with `LINKGUARD_REPORT ` (strip the prefix and parse the remaining JSON). The report has `schemaVersion`, `command`, `buildTarget`, `success`, `preview`, `changed`, `fileChanged`, `written`, `settingsChanged`, `settingsWritten`, `reportingFailed`, `outputPath`, `content`, `message`, `details`, and `assemblies`. The process exits **0** for success and **1** for a failed command. Invalid commands still emit a JSON error when the report path is valid and unused. If Unity fails to open/compile the project before the method is invoked, there may be no report: treat that as a failure and inspect the Unity log.
+
+| Command | Function |
+|---|---|
+| `help` | Print available commands (default). |
+| `scan` | Discover assemblies and types, with origin and source. No asset writes. |
+| `generate` | Generate link.xml for explicitly selected assemblies; repeat `-linkGuardAssembly Game.Core` for each assembly. |
+| `merge` | Merge existing project-owned link.xml files. Invalid input prevents writing; custom merge providers are not invoked by this CLI. |
+| `validate` | Preview entries to remove from the current link.xml for the active build target. |
+| `sync` | Preview additive project-code coverage; repeat `-linkGuardScope "Game.*"` for explicit scope patterns, or use `-linkGuardIncludeExternal` to opt into external assemblies. |
+| `proguard` | Scan Android artifacts and preview keep rules (requires `-buildTarget Android` and Android Build Support). |
+
+**Preview first:** all commands default to dry-run: inspect `content` and `details`, and verify the selected build target before approving changes. To write a generated file, rerun the same command with `-linkGuardApply`; replacing an existing file additionally requires `-linkGuardOverwrite`. Apply preserves existing file permissions and refuses read-only files or security metadata it cannot safely reproduce. It stages the complete file and requires filesystem support for an exclusive rename or atomic replacement; unsupported filesystems fail rather than fall back to an unsafe write. If the target changes during generation, apply refuses the write; a change at the final replacement is retained in a recovery file whose path is reported. Only the standard Link Guard asset destinations are written (`Assets/link.xml` and `Assets/Plugins/Android/proguard-user.txt`); ProGuard apply also enables Custom ProGuard File in Player Settings, even when the rules file is already current; this settings-only change does not require overwrite. If report output fails after an asset write, the log report marks `reportingFailed` and preserves what was written. Use version control to review the resulting diff. Unity itself can refresh/import the project during batch startup, so use an isolated copy if the project must remain completely untouched. The entry point exits Unity itself; `-quit` is not needed.
 
 ### ProGuard Rules
 Switch to the **ProGuard** tab to generate Android R8/ProGuard `-keep` rules. ProGuard shrinks Java/Kotlin code, so

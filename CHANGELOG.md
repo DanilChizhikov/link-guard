@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Editor package update window with compatibility-checked Git and registry releases, release notes and version-specific or permanent skip preferences.
+- Provider-neutral Unity batchmode interface for coding agents and CI: assembly scanning, link.xml generation, merge, sync, validation and ProGuard preview, with JSON reports, exit codes and explicit opt-in to write or overwrite generated files.
+
+### Fixed
+- Batch writes preserve existing access permissions and stage complete files before replacing the target; detected concurrent target changes are rejected or retained for recovery, and failed commands emit a JSON report when the requested path is valid and unused.
+
 ## [1.4.0] - 2026-07-23
 
 ### Added
